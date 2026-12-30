@@ -1,29 +1,49 @@
-name: Worldfall 简中整合包
+name: Worldfall 提取与汉化发布
 on:
   push:
     branches: [main]
-    paths:
-      - Worldfall.dll
-      - downloads/cz.txt
-      - template/**
-      - build.py
-      - .github/workflows/build.yml
-  workflow_dispatch:
+    paths: [Worldfall.dll, downloads/cz.txt, downloads/missing_cz.txt]
+  pull_request:
+    branches: [main]
+    paths: [downloads/cz.txt, downloads/missing_cz.txt, downloads/template.txt, downloads/version.json]
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: 重新提取或核对完成后发布
+        type: choice
+        options: [extract, publish]
+        default: extract
+        required: true
 
 permissions:
-  contents: write
-
-concurrency:
-  group: worldfall-publish
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  package:
-    if: github.event_name != 'release' || !contains(github.event.release.tag_name, '-zh.')
+  check:
+    name: 核对译文与 DLL
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          lfs: true
+          persist-credentials: false
+      - run: python3 build.py check
+
+  sync:
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'release' || !contains(github.event.release.tag_name, '-zh.')) &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    concurrency:
+      group: worldfall-main
+      cancel-in-progress: false
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -31,30 +51,58 @@ jobs:
         with:
           ref: main
           lfs: true
-      - name: 导入本体并生成下载文件
+          fetch-depth: 0
+      - name: 判定本体更新或译文提交
+        id: mode
         env:
+          BEFORE: ${{ github.event.before }}
+          OPERATION: ${{ inputs.operation }}
           TAG: ${{ github.event.release.tag_name }}
         run: |
+          mode=extract
           if [[ "$GITHUB_EVENT_NAME" == release ]]; then
             gh release download --dir incoming --pattern '*.zip' --pattern '*.dll' -- "$TAG"
-            python3 build.py --publish incoming
-          else
-            python3 build.py --publish
+            mode=import
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            mode="$OPERATION"
+          elif [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+            if ! git diff --quiet "$GITHUB_SHA" HEAD -- Worldfall.dll downloads; then
+              echo '已有更新的本体或译文提交，本次退出'
+              mode=skip
+            elif git diff --quiet "$BEFORE" "$GITHUB_SHA" -- Worldfall.dll &&
+                 ! git diff --quiet "$BEFORE" "$GITHUB_SHA" -- downloads/cz.txt downloads/missing_cz.txt; then
+              mode=publish
+            fi
           fi
-      - name: 同步仓库目录并发布同一版本的附件
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - name: 提取 Key 并撤下旧整合包
+        if: steps.mode.outputs.mode == 'extract' || steps.mode.outputs.mode == 'import'
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            python3 build.py extract incoming
+          else
+            python3 build.py extract
+          fi
+      - name: 完整校验通过后才生成汉化包
+        if: steps.mode.outputs.mode == 'publish'
+        run: python3 build.py package --revision "$GITHUB_RUN_NUMBER"
+      - name: 同步下载目录
+        if: steps.mode.outputs.mode != 'skip'
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add Worldfall.dll downloads
+          git add -A -- Worldfall.dll downloads
           if ! git diff --cached --quiet; then
-            git commit -m '同步 Worldfall 整合包和翻译文件'
+            git commit -m '同步 Worldfall 译文和下载目录'
+            git push origin HEAD:main
           fi
-          git push origin HEAD:main
-          version=$(cat dist/version)
-          tag="v$version-zh.$GITHUB_RUN_NUMBER"
+      - name: 发布通过核对的汉化版
+        if: steps.mode.outputs.mode == 'publish'
+        run: |
+          tag=$(cat dist/tag)
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --target "$(git rev-parse HEAD)" --latest \
-              --title "Worldfall $version 简中整合包 · $GITHUB_RUN_NUMBER" \
-              --notes '下载 Worldfall-zh-CN.zip 安装。翻译请修改 downloads/cz.txt 并提交 PR。' \
-              downloads/Worldfall-zh-CN.zip downloads/cz.txt downloads/template.txt downloads/missing_cz.txt
+              --title "Worldfall 简体中文 $tag" \
+              --notes '已核对本体、完整译文和空白模板，缺译 0 条。' \
+              "dist/Worldfall-$tag.zip" downloads/cz.txt downloads/template.txt downloads/version.json
           fi

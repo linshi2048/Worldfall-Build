@@ -1,9 +1,10 @@
 """Package the original Worldfall DLL and the NML language adapter."""
+import argparse
 import hashlib
 import json
 import re
 import struct
-import sys
+from collections import Counter
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -49,37 +50,6 @@ def entry(line):
     return key, value.strip()
 
 
-def merge_language(resource):
-    saved = (DOWNLOADS / 'cz.txt').read_text(encoding='utf-8-sig')
-    translations = dict(filter(None, map(entry, saved.splitlines())))
-    lines = []
-    blank = []
-    missing = {}
-    keys = set()
-    reused = set()
-    for line in resource.splitlines():
-        pair = entry(line)
-        if pair:
-            key, original = pair
-            if key in keys:
-                continue
-            keys.add(key)
-            value = translations.get(key) or original
-            if translations.get(key):
-                reused.add(key)
-            if not value:
-                missing[key] = f'{key} ='
-            line = f'{key} = {value}'.rstrip()
-        blank.append(f'{key} =' if pair else line)
-        lines.append(line)
-    if not keys:
-        raise ValueError('简中资源为空')
-    print(f'共 {len(keys)} 条，沿用 {len(reused)} 条，待翻译 {len(missing)} 条')
-    (OUTPUT / 'template.txt').write_bytes(('\n'.join(blank) + '\n').encode())
-    (OUTPUT / 'missing_cz.txt').write_bytes(''.join(line + '\n' for line in missing.values()).encode())
-    return '\n'.join(lines) + '\n'
-
-
 def read_input(source):
     if source.is_dir():
         assets = [path for path in source.iterdir() if path.suffix.lower() in ('.dll', '.zip')]
@@ -95,15 +65,110 @@ def read_input(source):
         return archive.read(dlls[0])
 
 
-def build(source, publish=False):
-    data = read_input(source)
+def parse(text, name, embedded=False):
+    values = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        pair = entry(line)
+        if pair is None:
+            continue
+        key, value = pair
+        if key in values:
+            if embedded and values[key] == value:
+                continue
+            raise ValueError(f'{name}:{number} 重复 Key {key}')
+        values[key] = value
+    return values
+
+
+def read_text(name):
+    return (DOWNLOADS / name).read_text(encoding='utf-8-sig')
+
+
+def validate(key, value):
+    for label, pattern in [('占位符', r'\{\d+[^{}]*\}'), ('换行符', r'\\n'),
+                           ('富文本标签', r'</?(?:b|color|i|size)(?:=[^>]+)?>')]:
+        if Counter(re.findall(pattern, key)) != Counter(re.findall(pattern, value)):
+            raise ValueError(f'{label}不匹配：{key}')
+    stack = []
+    for close, name in re.findall(r'<(/?)(b|color|i|size)(?:=[^>]+)?>', value):
+        if not close:
+            stack.append(name)
+        elif not stack or stack.pop() != name:
+            raise ValueError(f'标签嵌套错误：{key}')
+    if stack:
+        raise ValueError(f'标签未闭合：{key}')
+
+
+def render(resource, values):
+    lines = []
+    seen = set()
+    for line in resource.splitlines():
+        pair = entry(line)
+        if pair:
+            key = pair[0]
+            if key in seen:
+                continue
+            seen.add(key)
+            line = f'{key} = {values.get(key, "")}'.rstrip()
+        lines.append(line)
+    return '\n'.join(lines) + '\n'
+
+
+def prepare(data, extracting):
     version, resource = inspect_dll(data)
+    original = parse(resource, 'DLL', embedded=True)
+    if not original:
+        raise ValueError('DLL 中没有语言条目')
+    identity = {'version': version, 'sha256': hashlib.sha256(data).hexdigest()}
+    full = parse(read_text('cz.txt'), 'cz.txt')
+    marker = f"# Worldfall {version} SHA256 {identity['sha256']}"
+    if extracting:
+        values = {key: full.get(key) or default for key, default in original.items()}
+    else:
+        if json.loads(read_text('version.json')) != identity:
+            raise ValueError('DLL 与提取记录不匹配，请先提取新版文本')
+        blank = parse(read_text('template.txt'), 'template.txt')
+        if any(blank.values()):
+            raise ValueError('template.txt 应保留空白译文')
+        for name, entries in [('template.txt', blank), ('cz.txt', full)]:
+            diff = original.keys() ^ entries.keys()
+            if diff:
+                raise ValueError(f'{name} 与 DLL 的 Key 不一致：{sorted(diff)[:5]}')
+        values = full
+        pending = DOWNLOADS / 'missing_cz.txt'
+        if pending.exists():
+            submitted = read_text(pending.name)
+            if not submitted.splitlines() or submitted.splitlines()[0] != marker:
+                raise ValueError('缺译清单与当前 DLL 不匹配，请保留最新文件首行')
+            for key, value in parse(submitted, pending.name).items():
+                if key not in values:
+                    raise ValueError(f'未知 Key：{key}')
+                if value:
+                    if values[key] and values[key] != value:
+                        raise ValueError(f'两份文件译文冲突：{key}')
+                    values[key] = value
+        for key, value in values.items():
+            if value:
+                validate(key, value)
+    missing = [key for key, value in values.items() if not value]
+    print(f'Worldfall {version}，共 {len(values)} 条，已译 {len(values)-len(missing)} 条，缺译 {len(missing)} 条')
+    if missing and not extracting:
+        raise ValueError(f'仍有 {len(missing)} 条待翻译，示例：{missing[:5]}')
+    files = {'cz.txt': render(resource, values), 'template.txt': render(resource, {}),
+             'version.json': json.dumps(identity, indent=2) + '\n'}
+    if extracting:
+        files['missing_cz.txt'] = marker + '\n' + ''.join(f'{key} =\n' for key in missing)
+    return version, files
+
+
+def package(data, version, lang, revision):
     OUTPUT.mkdir(exist_ok=True)
-    lang = merge_language(resource)
-    (OUTPUT / 'cz.txt').write_bytes(lang.encode())
+    tag = f'v{version}-zh.{revision}'
+    target = OUTPUT / f'Worldfall-{tag}.zip'
     manifest = json.loads((TEMPLATE / 'mod.json').read_text(encoding='utf-8-sig'))
     manifest['version'] = version
-    target = OUTPUT / f'Worldfall-{version}-zh-CN.zip'
     dll_path = f'{MOD}/Assemblies/Worldfall.dll'
     with ZipFile(target, 'w') as archive:
         # Fixed timestamps keep repeated builds from adding redundant LFS objects.
@@ -122,19 +187,42 @@ def build(source, publish=False):
         if archive.testzip() or archive.read(dll_path) != data:
             raise ValueError('安装包校验失败')
     print(f'{target}  DLL SHA256 {hashlib.sha256(data).hexdigest()}')
-    if publish:
-        import shutil
-        for name in ('cz.txt', 'template.txt', 'missing_cz.txt'):
-            shutil.copyfile(OUTPUT / name, DOWNLOADS / name)
-        shutil.copyfile(target, DOWNLOADS / 'Worldfall-zh-CN.zip')
-        if source.is_dir():
+    (OUTPUT / 'tag').write_text(tag, encoding='utf-8')
+    (DOWNLOADS / 'Worldfall-zh-CN.zip').write_bytes(target.read_bytes())
+
+
+def process(command, source, revision=None):
+    data = read_input(source)
+    version, files = prepare(data, command == 'extract')
+    if command == 'check':
+        return
+    if command == 'package':
+        package(data, version, files['cz.txt'], revision)
+    else:
+        if source != Path('Worldfall.dll'):
             Path('Worldfall.dll').write_bytes(data)
-        (OUTPUT / 'version').write_text(version, encoding='utf-8')
+        (DOWNLOADS / 'Worldfall-zh-CN.zip').unlink(missing_ok=True)
+    for name, content in files.items():
+        (DOWNLOADS / name).write_bytes(content.encode())
+    if command == 'package':
+        (DOWNLOADS / 'missing_cz.txt').unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('command', choices=('extract', 'check', 'package'), default='extract', nargs='?')
+    parser.add_argument('source', type=Path, nargs='?', default=Path('Worldfall.dll'))
+    parser.add_argument('--revision', type=int)
+    args = parser.parse_args()
+    if args.command != 'extract' and args.source != Path('Worldfall.dll'):
+        parser.error('校验和发布使用仓库根目录的 DLL')
+    if args.command == 'package' and args.revision is None:
+        parser.error('发布时必须指定 --revision')
+    try:
+        process(**vars(args))
+    except ValueError as error:
+        parser.exit(1, f'{error}\n')
 
 
 if __name__ == '__main__':
-    import argparse
-    parser = argparse.ArgumentParser()
-    parser.add_argument('source', type=Path, nargs='?', default=Path('Worldfall.dll'))
-    parser.add_argument('--publish', action='store_true', help='同步仓库下载目录及 Release 输入')
-    build(**vars(parser.parse_args()))
+    main()

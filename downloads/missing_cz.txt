@@ -1,3 +1,4 @@
+# Worldfall 0.9.10 SHA256 21b69969b08a7f9c31622b61d80a5ea49f216e936c505fa39490fd9b227add5f
 Earthshaping: raise =
 Raise a mound of earth where you aim =
 Earthshaping: sink =
