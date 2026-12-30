@@ -5,11 +5,12 @@ import re
 import struct
 import sys
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 TEMPLATE = Path('template')
 MOD = 'S3COND2_WORLDFALL'
 OUTPUT = Path('dist')
+DOWNLOADS = Path('downloads')
 
 
 def inspect_dll(data):
@@ -49,9 +50,10 @@ def entry(line):
 
 
 def merge_language(resource):
-    saved = (TEMPLATE / 'lang/cz.txt').read_text(encoding='utf-8-sig')
+    saved = (DOWNLOADS / 'cz.txt').read_text(encoding='utf-8-sig')
     translations = dict(filter(None, map(entry, saved.splitlines())))
     lines = []
+    blank = []
     missing = {}
     keys = set()
     reused = set()
@@ -59,6 +61,8 @@ def merge_language(resource):
         pair = entry(line)
         if pair:
             key, original = pair
+            if key in keys:
+                continue
             keys.add(key)
             value = translations.get(key) or original
             if translations.get(key):
@@ -66,11 +70,13 @@ def merge_language(resource):
             if not value:
                 missing[key] = f'{key} ='
             line = f'{key} = {value}'.rstrip()
+        blank.append(f'{key} =' if pair else line)
         lines.append(line)
     if not keys:
         raise ValueError('简中资源为空')
     print(f'共 {len(keys)} 条，沿用 {len(reused)} 条，待翻译 {len(missing)} 条')
-    (OUTPUT / 'missing_cz.txt').write_text('\n'.join(missing.values()), encoding='utf-8')
+    (OUTPUT / 'template.txt').write_bytes(('\n'.join(blank) + '\n').encode())
+    (OUTPUT / 'missing_cz.txt').write_bytes(''.join(line + '\n' for line in missing.values()).encode())
     return '\n'.join(lines) + '\n'
 
 
@@ -89,26 +95,46 @@ def read_input(source):
         return archive.read(dlls[0])
 
 
-def build(source):
+def build(source, publish=False):
     data = read_input(source)
     version, resource = inspect_dll(data)
     OUTPUT.mkdir(exist_ok=True)
     lang = merge_language(resource)
+    (OUTPUT / 'cz.txt').write_bytes(lang.encode())
     manifest = json.loads((TEMPLATE / 'mod.json').read_text(encoding='utf-8-sig'))
     manifest['version'] = version
     target = OUTPUT / f'Worldfall-{version}-zh-CN.zip'
     dll_path = f'{MOD}/Assemblies/Worldfall.dll'
-    with ZipFile(target, 'w', ZIP_DEFLATED, compresslevel=1) as archive:
-        archive.writestr(dll_path, data)
+    with ZipFile(target, 'w') as archive:
+        # Fixed timestamps keep repeated builds from adding redundant LFS objects.
+        def add(path, content):
+            info = ZipInfo(path)
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, content, compress_type=ZIP_DEFLATED, compresslevel=1)
+
+        add(dll_path, data)
         for name in ('WorldfallLangPath.cs', 'icon.png', 'LICENSE.txt'):
-            archive.write(TEMPLATE / name, f'{MOD}/{name}')
-        archive.writestr(f'{MOD}/mod.json', json.dumps(manifest, ensure_ascii=False, indent=2))
-        archive.writestr(f'{MOD}/lang/cz.txt', lang)
+            add(f'{MOD}/{name}', (TEMPLATE / name).read_bytes())
+        add(f'{MOD}/mod.json', json.dumps(manifest, ensure_ascii=False, indent=2))
+        add(f'{MOD}/lang/cz.txt', lang)
     with ZipFile(target) as archive:
         if archive.testzip() or archive.read(dll_path) != data:
             raise ValueError('安装包校验失败')
     print(f'{target}  DLL SHA256 {hashlib.sha256(data).hexdigest()}')
+    if publish:
+        import shutil
+        for name in ('cz.txt', 'template.txt', 'missing_cz.txt'):
+            shutil.copyfile(OUTPUT / name, DOWNLOADS / name)
+        shutil.copyfile(target, DOWNLOADS / 'Worldfall-zh-CN.zip')
+        if source.is_dir():
+            Path('Worldfall.dll').write_bytes(data)
+        (OUTPUT / 'version').write_text(version, encoding='utf-8')
 
 
 if __name__ == '__main__':
-    build(Path(sys.argv[1] if len(sys.argv) > 1 else 'Worldfall.dll'))
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('source', type=Path, nargs='?', default=Path('Worldfall.dll'))
+    parser.add_argument('--publish', action='store_true', help='同步仓库下载目录及 Release 输入')
+    build(**vars(parser.parse_args()))

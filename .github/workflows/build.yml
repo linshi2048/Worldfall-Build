@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - Worldfall.dll
+      - downloads/cz.txt
       - template/**
       - build.py
       - .github/workflows/build.yml
@@ -12,34 +13,48 @@ on:
     types: [published]
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: worldfall-publish
+  cancel-in-progress: false
 
 jobs:
   package:
+    if: github.event_name != 'release' || !contains(github.event.release.tag_name, '-zh.')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: main
-          lfs: ${{ github.event_name != 'release' }}
-          persist-credentials: false
-      - name: 读取本次 Release 随附的 NML 压缩包或 DLL
-        if: github.event_name == 'release'
+          lfs: true
+      - name: 导入本体并生成下载文件
         env:
-          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
         run: |
-          gh release download --repo "$GITHUB_REPOSITORY" --dir incoming --pattern '*.zip' --pattern '*.dll' -- "$TAG"
-          python3 build.py incoming
-      - name: 合并简中并校验安装包
-        if: github.event_name != 'release'
-        run: python3 build.py
-      - name: 保存安装包和待翻译清单
-        uses: actions/upload-artifact@v7
-        with:
-          name: Worldfall-zh-CN
-          path: dist/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 30
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            gh release download --dir incoming --pattern '*.zip' --pattern '*.dll' -- "$TAG"
+            python3 build.py --publish incoming
+          else
+            python3 build.py --publish
+          fi
+      - name: 同步仓库目录并发布同一版本的附件
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Worldfall.dll downloads
+          if ! git diff --cached --quiet; then
+            git commit -m '同步 Worldfall 整合包和翻译文件'
+          fi
+          git push origin HEAD:main
+          version=$(cat dist/version)
+          tag="v$version-zh.$GITHUB_RUN_NUMBER"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$(git rev-parse HEAD)" --latest \
+              --title "Worldfall $version 简中整合包 · $GITHUB_RUN_NUMBER" \
+              --notes '下载 Worldfall-zh-CN.zip 安装。翻译请修改 downloads/cz.txt 并提交 PR。' \
+              downloads/Worldfall-zh-CN.zip downloads/cz.txt downloads/template.txt downloads/missing_cz.txt
+          fi
