@@ -1,0 +1,9 @@
+{
+  "name": "Worldfall",
+  "author": "s3cond2",
+  "version": "0.9.8",
+  "description": "Take control of any creature and see the world through its eyes in 3D: possess it (G), then mouse to look, WASD to walk, left click to attack, E to talk or enter. F1 lists every control, F2 opens the settings.",
+  "GUID": "s3cond2.worldfall",
+  "iconPath": "icon.png",
+  "RepoUrl": "https://worldfall3d.com"
+}

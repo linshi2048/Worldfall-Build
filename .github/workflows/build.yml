@@ -1,0 +1,45 @@
+name: Worldfall 简中整合包
+on:
+  push:
+    branches: [main]
+    paths:
+      - Worldfall.dll
+      - template/**
+      - build.py
+      - .github/workflows/build.yml
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          lfs: ${{ github.event_name != 'release' }}
+          persist-credentials: false
+      - name: 读取本次 Release 随附的 NML 压缩包或 DLL
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --dir incoming --pattern '*.zip' --pattern '*.dll' -- "$TAG"
+          python3 build.py incoming
+      - name: 合并简中并校验安装包
+        if: github.event_name != 'release'
+        run: python3 build.py
+      - name: 保存安装包和待翻译清单
+        uses: actions/upload-artifact@v7
+        with:
+          name: Worldfall-zh-CN
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
